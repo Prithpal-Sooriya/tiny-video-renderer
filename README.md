@@ -20,10 +20,10 @@ The same file is committed at [`docs/walkthrough.mp4`](docs/walkthrough.mp4) if 
 
    ```bash
    mkdir -p render
-   curl -fsSL https://raw.githubusercontent.com/Prithpal-Sooriya/tiny-video-renderer/v0.2.4/vw.ts -o render/vw.ts
-   echo "c98273068e8498394158a48d65422ce55c37a616cd2ac4082e025978196e9270  render/vw.ts" | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -)
-   curl -fsSL https://raw.githubusercontent.com/Prithpal-Sooriya/tiny-video-renderer/v0.2.4/layout-check.js -o render/layout-check.js
-   echo "62a41100d7522f3d116028dd963389c62d74bb271fcdc7f9b32477bd1318055b  render/layout-check.js" | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -)
+   curl -fsSL https://raw.githubusercontent.com/Prithpal-Sooriya/tiny-video-renderer/v0.3.0/vw.ts -o render/vw.ts
+   echo "f0e9c142b04792227ee16efbbe35c64bf646f1dfbb4fc71a322aa53ee77f9a80  render/vw.ts" | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -)
+   curl -fsSL https://raw.githubusercontent.com/Prithpal-Sooriya/tiny-video-renderer/v0.3.0/layout-check.js -o render/layout-check.js
+   echo "8abb873b5629a7fee1822d67a5551a692430e0fb8356271ab4aa342871195b7b  render/layout-check.js" | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -)
    ```
 
 2. Append this to the skill's `SKILL.md` (adjust the `render/` path if you put the file elsewhere):
@@ -31,7 +31,7 @@ The same file is committed at [`docs/walkthrough.mp4`](docs/walkthrough.mp4) if 
    ````markdown
    ## Rendering video
 
-   Render with `render/vw.ts` (no npm install; needs Node 22.18+, Chrome and ffmpeg). Keep `render/layout-check.js` beside `render/vw.ts`: every render runs the layout check and fails if it is missing.
+   Render with `render/vw.ts` (no npm install; needs Node 22.18+, Chrome and ffmpeg). Keep `render/layout-check.js` beside `render/vw.ts`: every render runs the layout check (opt out with `--no-check`) and fails if it is missing.
 
        node render/vw.ts render <timeline.ts> --dry-run                    # validate first, about a second
        node render/vw.ts render <timeline.ts> --check --frames check-frames/ # layout and contrast check, one PNG per beat
@@ -58,7 +58,7 @@ The same file is committed at [`docs/walkthrough.mp4`](docs/walkthrough.mp4) if 
 ## Use
 
 ```bash
-node vw.ts render <timeline.ts> [--output out.mp4] [--fps N] [--chrome PATH] [--no-sandbox] [--dry-run] [--check] [--frames DIR] [--verbose]
+node vw.ts render <timeline.ts> [--output out.mp4] [--fps N] [--chrome PATH] [--no-sandbox] [--dry-run] [--check] [--no-check] [--frames DIR] [--serve-root DIR] [--verbose]
 node vw.ts render example/timeline.ts --output hello.mp4   # other styles: change the import in example/timeline.ts
 ```
 
@@ -66,6 +66,31 @@ Exit code 0 on success; on failure `Error: ...` and usually `Hint: ...`, exit 1.
 Chrome is found via `--chrome`, `$CHROME_BIN`, Playwright's cached `chrome-headless-shell`, then system Chrome. Its sandbox stays on; if it cannot start (inside another sandbox or a container) the renderer retries without it and says so.
 
 A project's `timeline.ts` default-exports `{ meta: { title }, segments: [{ id, transition?: "fade" | "cut" | { type: "fade", duration } }], default_audio_track? }`. The audio track is `{ audio_file, length_s, timing: { perSegment } }` (path relative to the timeline); its timing overrides each segment's `advances`. `videowright.config.ts` sets `defaults: { resolution, fps }` (default 1920x1080 at 60). CSS imports are injected as `<style>`; images, fonts and audio are served from the project.
+
+A missing `audio_file` renders the video silent with a `Warning:` line instead of failing, and the command still exits 0 — the final `Rendered …` line carries a `(silent: audio file not found: …)` note — so a project can be laid out before narration is recorded. Check stderr or that note in pipelines where a missing track must fail.
+
+### Serving more than the project
+
+If your project imports files that live outside it (a theme shared by several projects, a kit the renderer sits inside), the server also serves those trees. Repeat `--serve-root DIR` to add one explicitly. When the project lives inside the same tree as the renderer but not inside the renderer's own folder, that enclosing tree is served automatically, with a `serve root (auto):` line on stderr, so a kit checkout works with no flags. The automatic rule never fires for a system-wide tree (the filesystem root, your home directory, the temp directory), `node_modules` is never indexed, and project paths always win on collision. Dotfiles (`.git`, `.env`, …) are never served from any root — including through a symlink.
+
+The URL namespace mirrors the filesystem: every served tree is mounted at `/`, and a project inside a served tree is served at its real path inside it (a project at `kit/sub/example` is loaded from `/sub/example/timeline.ts`), so relative imports resolve exactly as they do on disk, at any nesting depth. A project outside every served tree is loaded from `/c/`, and its relative imports then resolve against the served roots' namespace — write them relative to the root that serves the file.
+
+### The layout check
+
+Every render runs the layout check (opt out with `--no-check`); it needs `layout-check.js` beside `vw.ts` unless you opt out. It is brand-agnostic: the messages suggest classes from the project's own CSS. To make the hints specific, add a `layout-check.vocab.json` beside the project's `videowright.config.ts`:
+
+```json
+{
+  "sizes": { "xl": "text-heading-lg" },
+  "greys": { "text": "text-secondary" },
+  "hues": { "blue": "text-blue-500" },
+  "palette": ["#ff5c00"],
+  "chrome": "[data-logo]",
+  "hints": { "text-body-sm": "use text-caption for captions" }
+}
+```
+
+`chrome` names selectors that nothing may cover; `hints` replaces the message for one class. A `palette` entry is a colour literal (`#ff5c00`, `oklch(...)`) or hue name treated as on-brand: arbitrary-value classes carrying it (e.g. `bg-[#ff5c00]`) are exempt from the class lint, and palette hue names count as known hues. Contrast is checked on flat colours and gradient stops (hex, rgb, hsl, oklch/oklab, `color()`), compositing nested semi-transparent ancestors once. Stylesheets the page cannot read (cross-origin imports) skip only the class lint, with a note.
 
 ## Styles
 

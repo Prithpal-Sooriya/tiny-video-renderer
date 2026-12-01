@@ -1,17 +1,23 @@
-(function vwLayoutCheck(segmentId) {
+(function vwLayoutCheck(segmentId, vocab) {
+	vocab = vocab && typeof vocab === "object" && !Array.isArray(vocab) ? vocab : {};
 	const lintClasses = (scope, describe, findings, plain) => {
 		const known = new Set();
 		const walk = (rules) => {
 			for (const r of rules) {
 				if (r.selectorText) for (const m of r.selectorText.matchAll(/\.((?:\\.|[\w-])+)/g)) known.add(m[1].replace(/\\(.)/g, "$1"));
-				if (r.cssRules) walk(r.cssRules);
+				if (r.styleSheet) walk(r.styleSheet.cssRules);
+				else if (r.cssRules) walk(r.cssRules);
 			}
 		};
+		let unreadable = 0;
 		for (const sheet of document.styleSheets) {
 			try {
 				walk(sheet.cssRules);
-			} catch {}
+			} catch {
+				unreadable++;
+			}
 		}
+		if (unreadable) return unreadable;
 		const steps = (prefix) => [...known].filter((k) => k.startsWith(prefix + "-") && /^[\d.]+$/.test(k.slice(prefix.length + 1))).map((k) => +k.slice(prefix.length + 1));
 		const nearest = (prefix, n) => {
 			const all = steps(prefix);
@@ -19,46 +25,53 @@
 			const best = all.reduce((a, b) => (Math.abs(b - n) < Math.abs(a - n) ? b : a));
 			return `${prefix}-${best}`;
 		};
-		const SIZE = { xs: "text-body-xs", sm: "text-body-sm", base: "text-body-md", lg: "text-body-lg", xl: "text-heading-sm", "2xl": "text-heading-md", "3xl": "text-heading-lg", "4xl": "text-heading-lg", "5xl": "text-display-md", "6xl": "text-display-lg", "7xl": "text-display-xl", "8xl": "text-display-xl", "9xl": "text-display-xl" };
-		const HUE = { red: "error-default", rose: "error-default", pink: "error-default", green: "success-default", lime: "success-default", emerald: "success-default", blue: "primary-default", indigo: "primary-default", sky: "accent04-normal", cyan: "accent04-normal", orange: "accent01-normal", amber: "warning-default", yellow: "warning-default", purple: "accent02-normal", violet: "accent02-normal", fuchsia: "accent02-normal" };
-		const GREY = { text: "text-alternative", bg: "bg-section", border: "border-muted", fill: "fill-current", stroke: "stroke-current" };
+		const sizes = vocab.sizes || {};
+		const greys = vocab.greys || {};
+		const hues = vocab.hues || {};
+		const palette = new Set((Array.isArray(vocab.palette) ? vocab.palette : []).map((s) => String(s).toLowerCase()));
+		const custom = vocab.hints || {};
+		const sizeExamples = [...new Set(Object.values(sizes))].slice(0, 3).join(", ");
+		const typeHint = sizeExamples ? `use ${sizeExamples}` : "use a type class the stylesheets define";
+		const greyHint = (k) => (greys[k] ? `use ${greys[k]}` : `use a ${k === "text" ? "text" : k} class the stylesheets define`);
 		const hint = (c) => {
+			if (custom[c]) return custom[c];
 			const v = c.match(/^([a-z0-9-]+:)+(.+)$/);
 			if (v) return known.has(v[2]) ? `use ${v[2]} (no variants: one static frame, dark only)` : `no variants (${v[1]}); ${hint(v[2])}`;
 			let m;
-			if ((m = c.match(/^text-\[.*\]$/))) return "use a type role: text-body-md, text-heading-sm, text-display-md…";
-			if ((m = c.match(/^(bg|text|border|fill|stroke)-\[#.*\]$/))) return `use a design-system colour: ${GREY[m[1]]}, ${m[1]}-primary-default…`;
+			if ((m = c.match(/^(bg|text|border|fill|stroke)-\[#.*\]$/))) return greys[m[1]] ? `use a colour class the stylesheets define (e.g. ${greys[m[1]]})` : "use a colour class the stylesheets define";
+			if ((m = c.match(/^text-\[.*\]$/))) return typeHint;
 			if ((m = c.match(/^([a-z-]+)-\[.*\]$/))) return `no arbitrary values; use the scale (${m[1]}-8, ${m[1]}-1/2…) or flex-1`;
-			if ((m = c.match(/^text-(xs|sm|base|lg|[2-9]?xl)$/))) return `use ${SIZE[m[1]]}`;
+			if ((m = c.match(/^text-(xs|sm|base|lg|[2-9]?xl)$/))) return sizes[m[1]] ? `use ${sizes[m[1]]}` : typeHint;
 			if ((m = c.match(/^(text|bg|border|fill|stroke)-(white|black)$/))) {
-				if (m[1] === "text") return m[2] === "white" ? "use text-default" : "dark text fails contrast; use text-default";
-				if (m[1] === "bg") return m[2] === "black" ? "use bg-default" : "no white surfaces; use bg-section or bg-subsection";
-				return `use ${GREY[m[1]]}`;
+				if (m[1] === "text") return greys.text ? `use ${greys.text}` : `${m[2] === "white" ? "plain white" : "dark"} text often fails contrast; use the stylesheet's text classes`;
+				if (m[1] === "bg") return greys.bg ? (m[2] === "black" ? `use ${greys.bg}` : `no white surfaces; use ${greys.bg}`) : m[2] === "black" ? "use a background class the stylesheets define" : "no white surfaces; use a background class the stylesheets define";
+				return greyHint(m[1]);
 			}
-			if ((m = c.match(/^(text|bg|border|fill|stroke)-(gray|grey|slate|zinc|neutral|stone)-\d+$/))) return `use ${GREY[m[1]]}`;
-			if ((m = c.match(/^(text|bg|border|fill|stroke)-([a-z]+)-\d+$/)) && HUE[m[2]]) return `use ${m[1]}-${HUE[m[2]]}`;
-			if (c === "text-muted") return "text-muted fails AA in the dark theme; use text-alternative";
-			if ((m = c.match(/^text-(.+)$/)) && known.has(`bg-${m[1]}`)) return `${m[1]} is a fill, not readable as text; use bg-${m[1]} with text-default on it`;
+			if ((m = c.match(/^(text|bg|border|fill|stroke)-(gray|grey|slate|zinc|neutral|stone)-\d+$/))) return greys[m[1]] ? `use ${greys[m[1]]}` : "use a colour class the stylesheets define";
+			if ((m = c.match(/^(text|bg|border|fill|stroke)-([a-z]+)-\d+$/)) && (hues[m[2]] || palette.has(m[2]))) return hues[m[2]] ? `use ${m[1]}-${hues[m[2]]}` : greys[m[1]] ? `use ${greys[m[1]]}` : "use a colour class the stylesheets define";
+			if ((m = c.match(/^text-(.+)$/)) && known.has(`bg-${m[1]}`)) return `${m[1]} is a fill, not readable as text; use bg-${m[1]} with the default text colour on it`;
 			if ((m = c.match(/^text-text-(.+)$/))) return `use text-${m[1]}`;
 			if ((m = c.match(/^bg-background-(.+)$/))) return `use bg-${m[1]}`;
 			if ((m = c.match(/^border-border-(.+)$/))) return `use border-${m[1]}`;
 			if ((m = c.match(/^text-[sl]-(.+)$/)) && known.has(`text-${m[1]}`)) return `use text-${m[1]} (video-scaled)`;
-			if (c === "font-semibold") return "use font-bold (600 in the design system)";
-			if (/^font-(thin|extralight|light|normal|extrabold|black)$/.test(c)) return "use font-regular, font-medium or font-bold";
+			if (c === "font-semibold") return "use a bolder weight the stylesheets define";
+			if (/^font-(thin|extralight|light|normal|extrabold|black)$/.test(c)) return "use a weight class the stylesheets define";
 			if ((m = c.match(/^space-([xy])-(.+)$/))) return `use gap-${m[2]} on a flex parent (flex ${m[1] === "x" ? "flex-row" : "flex-col"} gap-${m[2]})`;
-			if (/^(leading|tracking)-/.test(c)) return "the type role sets line height and tracking; drop it";
+			if (/^(leading|tracking)-/.test(c)) return "the type class sets line height and tracking; drop it";
 			if (/^(animate|transition|duration|ease|delay)-?/.test(c)) return "animate with WAAPI element.animate() in play(); no CSS animation";
-			if (/^(shadow|drop-shadow|blur|backdrop)/.test(c)) return "no shadows or blurs; use a bg-subsection surface or border";
+			if (/^(shadow|drop-shadow|blur|backdrop)/.test(c)) return "no shadows or blurs; use a surface class or a border";
 			if ((m = c.match(/^(-?[a-z]+(?:-[a-z]+)?)-(\d+(?:\.\d+)?)$/))) {
 				const n = nearest(m[1], +m[2]);
 				if (n) return `not on the scale; use ${n}`;
 			}
-			return "not in kit/tailwind.css or kit.css; for a JS hook use a data- attribute";
+			return "not defined by the project's stylesheets; for a JS hook use a data- attribute";
 		};
 		const seen = new Set();
 		for (const el of scope.querySelectorAll("*")) {
 			for (const c of el.classList || []) {
-				if (known.has(c) || seen.has(c)) continue;
+				if (known.has(c) || seen.has(c) || palette.has(c.toLowerCase())) continue;
+				const pv = c.match(/^(?:[a-z0-9-]+:)?(?:bg|text|border|fill|stroke)-\[(.+)\]$/);
+				if (pv && palette.has(pv[1].toLowerCase())) continue;
 				seen.add(c);
 				findings.push({ kind: "unknown-class", key: `unknown-class|${c}`, msg: `unknown-class: ${c} -> ${hint(c)} (on ${describe(el)})`, rects: [plain(el.getBoundingClientRect())] });
 			}
@@ -72,7 +85,7 @@
 		return Number.isFinite(v) ? v : fallback;
 	};
 	const safe = { left: px("--safe-left", 96), top: px("--safe-top", 152), right: W - px("--safe-right", 96), bottom: H - px("--safe-bottom", 176) };
-	const CHROME = "[data-vw-chrome],.vw-lockup,.lockup,[data-fox],[data-wordmark],[data-fox-dev],[data-wordmark-dev],.vw-captions,.cap-pill,.cap,[data-cap]";
+	const CHROME = "[data-vw-chrome],.vw-lockup,.lockup,.vw-captions,.cap-pill,.cap,[data-cap]" + (typeof vocab.chrome === "string" && vocab.chrome.trim() ? "," + vocab.chrome.trim() : "");
 	const DECOR = "[data-vw-decor]";
 	const ALLOW = "[data-vw-allow-overlap]";
 	const TOL = 1.5;
@@ -110,7 +123,7 @@
 	const gradientColor = (img) => {
 		if (!img || img === "none") return null;
 		if (/url\(/.test(img)) return "unknown";
-		const stops = (img.match(/rgba?\([^)]*\)|#[0-9a-f]{3,8}\b/gi) || []).map(parseColor).filter(Boolean);
+		const stops = (img.match(/(?:rgba?|oklch|oklab|color)\([^)]*\)|#[0-9a-f]{3,8}\b/gi) || []).map(parseColor).filter(Boolean);
 		if (!stops.length) return null;
 		const n = stops.length;
 		const a = stops.reduce((s, c) => s + c.a, 0) / n;
@@ -129,7 +142,6 @@
 		const [x, y] = [lum(a), lum(b)].sort((p, q) => p - q);
 		return (y + 0.05) / (x + 0.05);
 	};
-	const over = (top, a, under) => ({ r: top.r * a + under.r * (1 - a), g: top.g * a + under.g * (1 - a), b: top.b * a + under.b * (1 - a) });
 	const hex = (c) => "#" + [c.r, c.g, c.b].map((v) => Math.round(v).toString(16).padStart(2, "0")).join("");
 
 	const opacityCache = new Map();
@@ -357,28 +369,40 @@
 			layers = [];
 			for (let p = clipText ? leaf.el.parentElement : leaf.el; p; p = p.parentElement) layers.push(p);
 		}
-		const below = [];
-		let unknown = false;
-		for (const el of layers) {
-			const lcs = getComputedStyle(el);
-			const o = effOpacity(el);
-			const grad = gradientColor(lcs.backgroundImage);
-			if (grad === "unknown" || /^(img|video|canvas|svg|picture)$/i.test(el.tagName)) {
-				unknown = true;
-				break;
+		const composite = (withFg) => {
+			let acc = withFg ? { r: fg.r * fg.a, g: fg.g * fg.a, b: fg.b * fg.a, a: fg.a } : { r: 0, g: 0, b: 0, a: 0 };
+			if (withFg && clipText) {
+				const lo = parseFloat(cs.opacity);
+				if (Number.isFinite(lo) && lo < 1) acc = { r: acc.r * lo, g: acc.g * lo, b: acc.b * lo, a: acc.a * lo };
 			}
-			const bg = parseColor(lcs.backgroundColor);
-			if (grad && grad.a * o > 0.01) below.push({ c: grad, a: grad.a * o });
-			if (bg && bg.a * o > 0.01) below.push({ c: bg, a: bg.a * o });
-			if (below.length && below[below.length - 1].a >= 0.99) break;
-		}
-		if (unknown) {
+			for (const el of layers) {
+				const lcs = getComputedStyle(el);
+				if (/^(img|video|canvas|svg|picture)$/i.test(el.tagName)) return null;
+				const grad = gradientColor(lcs.backgroundImage);
+				if (grad === "unknown") return null;
+				const o = parseFloat(lcs.opacity);
+				const own = Number.isFinite(o) && o < 1 ? o : 1;
+				const inGroup = el.contains(leaf.el);
+				const paint = (c) => {
+					if (!c || c.a <= 0.01) return;
+					const a = inGroup ? c.a : c.a * own;
+					const k = 1 - acc.a;
+					acc = { r: acc.r + c.r * a * k, g: acc.g + c.g * a * k, b: acc.b + c.b * a * k, a: acc.a + a * k };
+				};
+				paint(grad);
+				paint(parseColor(lcs.backgroundColor));
+				if (inGroup && own < 1) acc = { r: acc.r * own, g: acc.g * own, b: acc.b * own, a: acc.a * own };
+			}
+			return acc;
+		};
+		const bgP = composite(false);
+		if (!bgP) {
 			unknownBg++;
 			continue;
 		}
-		let bg = { r: 0, g: 0, b: 0 };
-		for (let k = below.length - 1; k >= 0; k--) bg = over(below[k].c, Math.min(1, below[k].a), bg);
-		const fgc = over(fg, Math.min(1, fg.a * leaf.op), bg);
+		const straight = (p) => (p.a === 0 ? { r: 0, g: 0, b: 0 } : { r: p.r / p.a, g: p.g / p.a, b: p.b / p.a });
+		const fgc = straight(composite(true));
+		const bg = straight(bgP);
 		const size = parseFloat(cs.fontSize);
 		const weight = parseInt(cs.fontWeight, 10) || 400;
 		const large = size >= 24 || (size >= 18.66 && weight >= 700);
@@ -387,11 +411,13 @@
 		if (got < need) add("low contrast", leaf.el, `${got.toFixed(2)}:1 < ${need}:1 (${hex(fgc)} on ${hex(bg)}, ${r0(size)}px${large ? " large" : ""})`, leaf.text, [leaf.box]);
 	}
 
-	const tw = !!rootStyle.getPropertyValue("--vw-tailwind").trim();
-	if (tw) lintClasses(scope, describe, findings, plain);
-
 	const notes = [];
 	const note = (key, msg) => notes.push({ key, msg });
+	const tw = !!rootStyle.getPropertyValue("--vw-tailwind").trim();
+	if (tw) {
+		const unreadable = lintClasses(scope, describe, findings, plain);
+		if (unreadable) note("unreadable-stylesheets", `class lint skipped: ${unreadable} stylesheet${unreadable === 1 ? "" : "s"} could not be read (cross-origin or failed import); unknown-class findings suppressed`);
+	}
 	const isCard = (b) => b.box.width >= 160 && b.box.height >= 80;
 	const cards = boxes.filter((b) => isCard(b) && !b.el.closest(ALLOW));
 	for (let i = 0; i < cards.length; i++) {
