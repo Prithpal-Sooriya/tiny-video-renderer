@@ -16,12 +16,14 @@ The same file is committed at [`docs/walkthrough.mp4`](docs/walkthrough.mp4) if 
 
 ## Add it to your skill (instructions for agents)
 
-1. Download the pinned file and verify it. Do not use `main` or a different version without reading the diff.
+1. Download the pinned files and verify them. Do not use `main` or a different version without reading the diff.
 
    ```bash
    mkdir -p render
-   curl -fsSL https://raw.githubusercontent.com/Prithpal-Sooriya/tiny-video-renderer/v0.2.3/vw.ts -o render/vw.ts
-   echo "4311f02377511163984bd222024d2f09e08377102ca91230b1edf80c039b7d51  render/vw.ts" | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -)
+   curl -fsSL https://raw.githubusercontent.com/Prithpal-Sooriya/tiny-video-renderer/v0.2.4/vw.ts -o render/vw.ts
+   echo "c98273068e8498394158a48d65422ce55c37a616cd2ac4082e025978196e9270  render/vw.ts" | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -)
+   curl -fsSL https://raw.githubusercontent.com/Prithpal-Sooriya/tiny-video-renderer/v0.2.4/layout-check.js -o render/layout-check.js
+   echo "62a41100d7522f3d116028dd963389c62d74bb271fcdc7f9b32477bd1318055b  render/layout-check.js" | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -)
    ```
 
 2. Append this to the skill's `SKILL.md` (adjust the `render/` path if you put the file elsewhere):
@@ -29,9 +31,10 @@ The same file is committed at [`docs/walkthrough.mp4`](docs/walkthrough.mp4) if 
    ````markdown
    ## Rendering video
 
-   Render with `render/vw.ts` (one file, no npm install; needs Node 22.18+, Chrome and ffmpeg):
+   Render with `render/vw.ts` (no npm install; needs Node 22.18+, Chrome and ffmpeg). Keep `render/layout-check.js` beside `render/vw.ts`: every render runs the layout check and fails if it is missing.
 
        node render/vw.ts render <timeline.ts> --dry-run                    # validate first, about a second
+       node render/vw.ts render <timeline.ts> --check --frames check-frames/ # layout and contrast check, one PNG per beat
        node render/vw.ts render <timeline.ts> --fps 6 --output preview.mp4 # cheap layout check
        node render/vw.ts render <timeline.ts> --output out.mp4
 
@@ -55,7 +58,7 @@ The same file is committed at [`docs/walkthrough.mp4`](docs/walkthrough.mp4) if 
 ## Use
 
 ```bash
-node vw.ts render <timeline.ts> [--output out.mp4] [--fps N] [--chrome PATH] [--no-sandbox] [--dry-run] [--verbose]
+node vw.ts render <timeline.ts> [--output out.mp4] [--fps N] [--chrome PATH] [--no-sandbox] [--dry-run] [--check] [--frames DIR] [--verbose]
 node vw.ts render example/timeline.ts --output hello.mp4   # other styles: change the import in example/timeline.ts
 ```
 
