@@ -1,7 +1,7 @@
 /**
  * tiny-video-renderer: render a Videowright-style project to MP4. One file, zero npm dependencies.
  *
- *   node vw.ts render <timeline.ts> [--output out.mp4] [--fps N] [--chrome PATH] [--no-sandbox] [--dry-run] [--check] [--frames DIR] [--verbose]
+ *   node vw.ts render <timeline.ts> [--output out.mp4] [--fps N] [--chrome PATH] [--no-sandbox] [--dry-run] [--check] [--no-check] [--serve-root DIR] [--frames DIR] [--verbose]
  *
  * Needs: Node 22.18+ (built-in TypeScript type stripping), Chrome/Chromium, ffmpeg. See README.md.
  *
@@ -396,7 +396,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpath
 import { createServer } from "node:http";
 import { register, stripTypeScriptTypes } from "node:module";
 import { homedir, platform, tmpdir } from "node:os";
-import { dirname, extname, join, relative, resolve, sep } from "node:path";
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const SELF = fileURLToPath(import.meta.url);
@@ -730,13 +730,16 @@ const SEGMENT_ID = /^[A-Za-z0-9_-]+$/;
  * answered from this index, so no request-derived string ever reaches the filesystem: `..`, absolute paths
  * and friends simply miss the map. Symlinks the project owner placed inside the project are followed, as
  * before, each directory once (a cycle is cut). */
-function indexServableFiles(root: string): Map<string, string> {
+function indexServableFiles(root: string, prefix = "/c/"): Map<string, string> {
 	const exact = new Map<string, string>();
 	const tsAliases: Array<[string, string]> = []; // extensionless and ".js" spellings of a .ts file
 	const indexAliases: Array<[string, string]> = []; // directory spelling of a dir/index.ts
-	const seen = new Set<string>([realpathSync(root)]);
+	const realRoot = realpathSync(root);
+	const seen = new Set<string>([realRoot]);
 	const walk = (abs: string, rel: string) => {
 		for (const ent of readdirSync(abs, { withFileTypes: true })) {
+			if (ent.name.startsWith(".")) continue;
+			if (ent.name === "node_modules") continue;
 			const entAbs = join(abs, ent.name);
 			const entRel = rel ? `${rel}/${ent.name}` : ent.name;
 			let st;
@@ -745,17 +748,27 @@ function indexServableFiles(root: string): Map<string, string> {
 			} catch {
 				continue;
 			}
+			let real;
+			try {
+				real = realpathSync(entAbs);
+			} catch {
+				continue;
+			}
+			if (relative(realRoot, real).split(sep).some((c) => c.startsWith(".") && c !== "." && c !== "..")) continue;
 			if (st.isDirectory()) {
-				const real = realpathSync(entAbs);
 				if (seen.has(real)) continue; // a symlink cycle or a second link to the same place
 				seen.add(real);
-				walk(entAbs, entRel);
+				try {
+					walk(entAbs, entRel);
+				} catch (e) {
+					console.warn(`Warning: skipped unreadable directory ${entRel} while serving ${root} (${(e as Error).message})`);
+				}
 			} else if (st.isFile()) {
-				exact.set(`/c/${entRel}`, entAbs);
+				exact.set(`${prefix}${entRel}`, entAbs);
 				const noExt = entRel.replace(/\.ts$/, "");
 				if (noExt !== entRel) {
-					tsAliases.push([`/c/${noExt}`, entAbs], [`/c/${noExt}.js`, entAbs]);
-					if (noExt.endsWith("/index")) indexAliases.push([`/c/${noExt.slice(0, -"/index".length)}`, entAbs]);
+					tsAliases.push([`${prefix}${noExt}`, entAbs], [`${prefix}${noExt}.js`, entAbs]);
+					if (noExt.endsWith("/index")) indexAliases.push([`${prefix}${noExt.slice(0, -"/index".length)}`, entAbs]);
 				}
 			}
 		}
@@ -766,8 +779,32 @@ function indexServableFiles(root: string): Map<string, string> {
 	return files;
 }
 
-export async function startServer(projectRoot: string, timelinePath: string, fps: number) {
-	const url = (abs: string) => `/c/${relative(projectRoot, abs).split(sep).map(encodeURIComponent).join("/")}`;
+const inside = (parent: string, child: string) => {
+	const rel = relative(parent, child);
+	return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+};
+
+export function extraServeRoots(projectRoot: string, explicit: string[] = [], selfDir: string = dirname(SELF)): { roots: string[]; auto: string[] } {
+	const real = (p: string) => (existsSync(p) ? realpathSync(p) : resolve(p));
+	const knownRoot = (p: string) => {
+		try {
+			return realpathSync(p);
+		} catch {
+			return "";
+		}
+	};
+	const enclosing = dirname(selfDir);
+	const systemRoot = new Set([sep, knownRoot(homedir()), knownRoot(tmpdir()), knownRoot("/tmp")].filter(Boolean));
+	const auto = !systemRoot.has(real(enclosing)) && inside(real(enclosing), real(projectRoot)) && real(selfDir) !== real(projectRoot) && !inside(real(selfDir), real(projectRoot)) ? [resolve(enclosing)] : [];
+	return { roots: [...new Set([...auto, ...explicit.map((p) => resolve(p))])], auto };
+}
+
+export async function startServer(projectRoot: string, timelinePath: string, fps: number, extraRoots: string[] = []) {
+	const roots = extraRoots.map((p) => realpathSync(p));
+	const realProject = realpathSync(projectRoot);
+	const mount = roots.filter((r) => inside(r, realProject)).sort((a, b) => b.length - a.length)[0];
+	const base = mount ? "/" + relative(mount, realProject).split(sep).map(encodeURIComponent).join("/") : "/c";
+	const url = (abs: string) => `${base}/${relative(projectRoot, abs).split(sep).map(encodeURIComponent).join("/")}`;
 	const segmentsDir = join(projectRoot, "segments");
 	const ids = existsSync(segmentsDir) ? readdirSync(segmentsDir).filter((n) => SEGMENT_ID.test(n) && existsSync(join(segmentsDir, n, "index.ts"))).sort() : [];
 	// Values are embedded in the generated module's source, so encode them as JS string literals. JSON.stringify
@@ -784,6 +821,9 @@ export async function startServer(projectRoot: string, timelinePath: string, fps
 	const browserSource = stripTypeScriptTypes(readFileSync(SELF, "utf-8").split("// @@NODE_ONLY@@")[0], { mode: "strip" });
 	// Requests are answered from this index of the project; the request path is only ever a map key.
 	const files = indexServableFiles(projectRoot);
+	if (base !== "/c") for (const [k, v] of indexServableFiles(projectRoot, `${base}/`)) if (!files.has(k)) files.set(k, v);
+	const extras = new Map<string, string>();
+	for (const root of roots) for (const [k, v] of indexServableFiles(root, "/")) if (!files.has(k) && !extras.has(k)) extras.set(k, v);
 
 	const server = createServer((req, res) => {
 		const send = (status: number, type: string, body: string | Buffer) => (res.writeHead(status, { "content-type": type, "cache-control": "no-store" }), res.end(body));
@@ -793,7 +833,7 @@ export async function startServer(projectRoot: string, timelinePath: string, fps
 			if (path === "/render.html") return send(200, "text/html; charset=utf-8", RENDER_HTML);
 			if (path === "/__vw/vw.ts") return send(200, JS, browserSource);
 			if (path === "/__vw/virtual.js") return send(200, JS, virtual);
-			const file = files.get(path);
+			const file = files.get(path) ?? extras.get(path);
 			if (!file) return send(404, "text/plain", `not found: ${path}`);
 			const ext = extname(file).toLowerCase();
 			const data = readFileSync(file);
@@ -861,6 +901,8 @@ export interface RenderOptions {
 	noSandbox?: boolean;
 	dryRun?: boolean;
 	check?: boolean;
+	noCheck?: boolean;
+	serveRoots?: string[];
 	frames?: string;
 	verbose?: boolean;
 }
@@ -955,11 +997,18 @@ export async function runRender(opts: RenderOptions) {
 	const fps = opts.fps ?? meta.fps;
 
 	const track = timeline.default_audio_track;
-	const audioFile = track ? resolve(dirname(timelinePath), track.audio_file) : undefined;
-	if (audioFile && !existsSync(audioFile)) throw new UserError(`Audio file not found: ${audioFile}`, "Check audio_file in default_audio_track.");
+	let audioFile = track ? resolve(dirname(timelinePath), track.audio_file) : undefined;
+	if (audioFile && !existsSync(audioFile)) {
+		console.warn(`Warning: audio file not found: ${track.audio_file} (rendering silent)`);
+		audioFile = undefined;
+	}
+	const silentAudio = track && !audioFile ? ` (silent: audio file not found: ${track.audio_file})` : "";
 	log(`timeline: ${timelinePath} (${timeline.segments.length} segments), ${width}x${height} @ ${fps}fps`);
 
-	const server = await startServer(root, timelinePath, fps);
+	for (const p of opts.serveRoots ?? []) if (!existsSync(p) || !statSync(p).isDirectory()) throw new UserError(`--serve-root is not a directory: ${resolve(p)}`, "Remove the flag or point it at a folder that exists.");
+	const { roots: allRoots, auto } = extraServeRoots(root, opts.serveRoots ?? []);
+	for (const p of auto) console.error(`serve root (auto): ${p}`);
+	const server = await startServer(root, timelinePath, fps, allRoots);
 	let browser: Awaited<ReturnType<typeof launchChrome>> | undefined;
 	let encoder: ChildProcess | undefined;
 	const cleanup = async () => {
@@ -1004,8 +1053,19 @@ export async function runRender(opts: RenderOptions) {
 		console.log(`total frames: ${total} (${(total / fps).toFixed(1)}s) at ${width}x${height} ${fps}fps`);
 		if (opts.dryRun) return { frames: total, duration: total / fps };
 
-		if (!existsSync(LAYOUT_CHECK)) throw new UserError(`Missing ${LAYOUT_CHECK}`, "Keep layout-check.js next to vw.ts.");
-		const checkSource = readFileSync(LAYOUT_CHECK, "utf-8");
+		const willCheck = opts.check || !opts.noCheck;
+		if (willCheck && !existsSync(LAYOUT_CHECK)) throw new UserError(`Missing ${LAYOUT_CHECK}`, "Keep layout-check.js next to vw.ts.");
+		const checkSource = willCheck ? readFileSync(LAYOUT_CHECK, "utf-8") : "";
+		const vocabPath = join(root, "layout-check.vocab.json");
+		let vocab: Record<string, unknown> | undefined;
+		if (willCheck && existsSync(vocabPath)) {
+			try {
+				vocab = JSON.parse(readFileSync(vocabPath, "utf-8"));
+			} catch (e) {
+				throw new UserError(`layout-check.vocab.json is not valid JSON: ${e instanceof Error ? e.message : String(e)}`);
+			}
+			if (!vocab || typeof vocab !== "object" || Array.isArray(vocab)) throw new UserError("layout-check.vocab.json must hold a JSON object", "Fields: sizes, greys, hues, palette, chrome, hints.");
+		}
 		const framesDir = opts.frames ? resolve(opts.frames) : undefined;
 		if (framesDir) mkdirSync(framesDir, { recursive: true });
 		const beatCount = new Map<string, number>(timeline.segments.map((s: any) => [s.id, advances[s.id].length]));
@@ -1017,7 +1077,7 @@ export async function runRender(opts: RenderOptions) {
 			const settled = await Promise.race([cdp.evaluate(SETTLE), timedOut]).finally(() => clearTimeout(timer));
 			if (settled === "timeout") console.warn(`Warning: ${segmentId} beat ${advanceIndex + 1}: images or animations did not settle within ${SETTLE_TIMEOUT_MS / 1000}s; measured as is`);
 			try {
-				const r = await cdp.evaluate<{ findings: LayoutFinding[]; notes: LayoutNote[]; unknownBg: number }>(`(${checkSource})(${JSON.stringify(segmentId)})`);
+				const r = await cdp.evaluate<{ findings: LayoutFinding[]; notes: LayoutNote[]; unknownBg: number }>(`(${checkSource})(${JSON.stringify(segmentId)}, ${JSON.stringify(vocab)})`);
 				unknownBg += r.unknownBg;
 				results.push({ segmentId, beat: advanceIndex + 1, beats: beatCount.get(segmentId)!, findings: r.findings, notes: r.notes });
 				if (framesDir) {
@@ -1030,6 +1090,7 @@ export async function runRender(opts: RenderOptions) {
 				await cdp.evaluate(RESTORE);
 			}
 		};
+		const maybeCheckBeat = willCheck ? checkBeat : async () => {};
 		const report = () => {
 			const { errors, lines, notes } = formatLayoutReport(results);
 			const checked = `${results.length} beat${results.length === 1 ? "" : "s"} in ${timeline.segments.length} segment${timeline.segments.length === 1 ? "" : "s"}`;
@@ -1095,7 +1156,7 @@ export async function runRender(opts: RenderOptions) {
 
 				while (next < schedule.length && schedule[next].globalFrame <= frame) {
 					const beat = schedule[next++];
-					if (frame > 0) await checkBeat(beat.segmentId, beat.advanceIndex);
+					if (frame > 0) await maybeCheckBeat(beat.segmentId, beat.advanceIndex);
 					await fireBeat(beat, () => next < schedule.length);
 				}
 
@@ -1110,7 +1171,7 @@ export async function runRender(opts: RenderOptions) {
 				}
 			}
 			const last = schedule.at(-1);
-			if (last && frame >= total) await checkBeat(last.segmentId, last.advanceIndex);
+			if (last && frame >= total) await maybeCheckBeat(last.segmentId, last.advanceIndex);
 		} finally {
 			ff.stdin.end();
 		}
@@ -1120,8 +1181,8 @@ export async function runRender(opts: RenderOptions) {
 			if (opts.verbose) console.error(`ffmpeg stderr:\n${ffErr}`);
 			throw new UserError("ffmpeg failed", "Run with --verbose to see ffmpeg's output.");
 		}
-		report();
-		return { outputPath: output, frames: frame, duration: frame / fps };
+		if (willCheck) report();
+		return { outputPath: output, frames: frame, duration: frame / fps, silentAudio };
 	} finally {
 		process.removeListener("SIGINT", onSignal);
 		process.removeListener("SIGTERM", onSignal);
@@ -1133,7 +1194,7 @@ export async function runRender(opts: RenderOptions) {
 // Command line
 // ---------------------------------------------------------------------------------------------------
 
-const USAGE = "Usage: node vw.ts render <timeline.ts> [--output out.mp4] [--fps N] [--chrome PATH] [--no-sandbox] [--dry-run] [--check] [--frames DIR] [--verbose]";
+const USAGE = "Usage: node vw.ts render <timeline.ts> [--output out.mp4] [--fps N] [--chrome PATH] [--no-sandbox] [--dry-run] [--check] [--no-check] [--serve-root DIR] [--frames DIR] [--verbose]";
 
 function parseArgs(argv: string[]): RenderOptions {
 	const [command, ...rest] = argv;
@@ -1150,12 +1211,16 @@ function parseArgs(argv: string[]): RenderOptions {
 		else if (arg === "--no-sandbox") opts.noSandbox = true;
 		else if (arg === "--dry-run") opts.dryRun = true;
 		else if (arg === "--check") opts.check = true;
+		else if (arg === "--no-check") opts.noCheck = true;
+		else if (arg === "--serve-root") (opts.serveRoots ??= []).push(value());
 		else if (arg === "--frames") opts.frames = value();
 		else if (arg === "--verbose") opts.verbose = true;
 		else throw new UserError(`Unknown option ${arg}`, USAGE);
 	}
 	if (positional.length !== 1) throw new UserError("Pass exactly one timeline path", USAGE);
 	if (opts.fps !== undefined && !(opts.fps > 0)) throw new UserError("--fps must be a positive number");
+	if (opts.check && opts.noCheck) throw new UserError("--no-check cannot be combined with --check", USAGE);
+	if (opts.noCheck && opts.frames) throw new UserError("--frames needs the layout check, so it cannot be combined with --no-check", USAGE);
 	opts.timeline = positional[0];
 	return opts;
 }
@@ -1168,7 +1233,7 @@ if (import.meta.main) {
 	// that is still evaluating (waiting on that import) would never finish.
 	Promise.resolve()
 		.then(() => runRender(parseArgs(process.argv.slice(2))))
-		.then((r) => "outputPath" in r && console.log(`Rendered ${r.frames} frames (${r.duration.toFixed(1)}s) to ${r.outputPath}`))
+		.then((r) => "outputPath" in r && console.log(`Rendered ${r.frames} frames (${r.duration.toFixed(1)}s) to ${r.outputPath}${r.silentAudio ?? ""}`))
 		.catch((e) => {
 			if (e instanceof UserError) console.error(`Error: ${e.message}${e.hint ? `\nHint: ${e.hint}` : ""}`);
 			else console.error(`Error: ${e instanceof Error ? (e.stack ?? e.message) : e}`);
